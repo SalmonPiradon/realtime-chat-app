@@ -1,6 +1,29 @@
-@ChatApi_HostAddress = http://localhost:5041
+@host = http://localhost:5041
 
-GET {{ChatApi_HostAddress}}/weatherforecast/
-Accept: application/json
+### Register
+POST {{host}}/api/auth/register
+Content-Type: application/json
 
-###
+{
+  "username": "salmon",
+  "displayName": "Salmon",
+  "email": "salmon@test.com",
+  "password": "12345678"
+}
+
+### Login
+# @name login
+POST {{host}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "salmon@test.com",
+  "password": "12345678"
+}
+
+### Me (with token)
+GET {{host}}/api/auth/me
+Authorization: Bearer {{login.response.body.token}}
+
+### Me (no token)
+GET {{host}}/api/auth/me
