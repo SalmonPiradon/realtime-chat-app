@@ -126,4 +126,30 @@ public class RoomsController(AppDbContext db) : ControllerBase
 
         return members;
     }
+
+    [HttpGet("{id:int}/messages")]
+    public async Task<ActionResult<List<MessageDto>>> GetMessages(int id)
+    {
+        var userId = CurrentUserId;
+        var isMember = await db.RoomMembers.AnyAsync(m => m.RoomId == id && m.UserId == userId);
+        if (!isMember) return Forbid();
+
+        var messages = await db.Messages
+            .Where(m => m.RoomId == id)
+            .OrderByDescending(m => m.SentAt)
+            .Take(50)
+            .Select(m => new MessageDto(
+                m.Id,
+                m.RoomId,
+                m.UserId,
+                m.User.Username,
+                m.User.DisplayName,
+                m.User.PhotoUrl,
+                m.Content,
+                m.SentAt))
+            .ToListAsync();
+
+        messages.Reverse();
+        return messages;
+    }
 }

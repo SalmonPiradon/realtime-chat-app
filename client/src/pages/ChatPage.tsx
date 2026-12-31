@@ -1,12 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import axios from "axios";
+import {
+  HubConnection,
+  HubConnectionBuilder,
+  HubConnectionState,
+} from "@microsoft/signalr";
 import { useAuth } from "../contexts/authentication";
 import type { Room, RoomMember } from "../types/room";
+import type { Message } from "../types/message";
 import Sidebar from "../components/Sidebar";
 import BrowseRoomsView from "../components/BrowseRoomsView";
 import CreateRoomModal from "../components/CreateRoomModal";
 import ConfirmModal from "../components/ConfirmModal";
 import RoomMembersPanel from "../components/RoomMembersPanel";
+import MessageList from "../components/MessageList";
+import MessageInput from "../components/MessageInput";
 
 const API_BASE_URL = import.meta.env.VITE_API_URL;
 
@@ -18,9 +26,14 @@ export default function ChatPage() {
   const [activeView, setActiveView] = useState<"chat" | "browse">("browse");
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
-  const [joiningRoomId, setJoiningRoomId] = useState<number | null>(null); //ใช้ปิดปุ่ม Join หลังกด join ห้องแล้ว
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [hubConnected, setHubConnected] = useState(false); // สถานะการเชื่อมต่อกับ SignalR ใช้เปิด-ปิดการส่งข้อความ
+  const [joiningRoomId, setJoiningRoomId] = useState<number | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<"leave" | "delete" | null>(null);
+
+  const connectionRef = useRef<HubConnection | null>(null);
 
   const joinedRooms = rooms.filter((r) => r.isJoined);
   const selectedRoom = joinedRooms.find((r) => r.id === selectedRoomId) ?? null;
@@ -39,13 +52,59 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
+    const connection = new HubConnectionBuilder()
+      .withUrl(`${API_BASE_URL}/hubs/chat`, {
+        accessTokenFactory: () => localStorage.getItem("token") ?? "",
+      })
+      .withAutomaticReconnect()
+      .build();
+
+    connection.onreconnecting(() => {
+      if (!cancelled) setHubConnected(false);
+    });
+
+    connection.onreconnected(() => {
+      if (!cancelled) setHubConnected(true);
+    });
+
+    connection.onclose(() => {
+      if (!cancelled) setHubConnected(false);
+    });
+
+    connectionRef.current = connection;
+
+    // เริ่มการเชื่อมต่อกับ SignalR
+    connection
+      .start()
+      .then(() => {
+        if (!cancelled) setHubConnected(true);
+      })
+      .catch(() => {
+        if (!cancelled) setHubConnected(false);
+      });
+
+    return () => {
+      cancelled = true;
+      setHubConnected(false);
+      connection.stop();
+      connectionRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!selectedRoomId) {
       setMembers([]);
+      setMessages([]);
       return;
     }
 
     let cancelled = false; //กันการทำงานซ้ำของ useEffect ถ้าเปลี่ยนห้องไปมาเร็วๆ
     setLoadingMembers(true);
+    setLoadingMessages(true);
+    setMessages([]);
+
     axios
       .get<RoomMember[]>(`${API_BASE_URL}/api/rooms/${selectedRoomId}/members`)
       .then((res) => {
@@ -55,10 +114,55 @@ export default function ChatPage() {
         if (!cancelled) setLoadingMembers(false);
       });
 
+    axios
+      .get<Message[]>(`${API_BASE_URL}/api/rooms/${selectedRoomId}/messages`)
+      .then((res) => {
+        if (!cancelled) {
+          setMessages((prev) => [
+            ...res.data,
+            ...prev.filter((m) => !res.data.some((old) => old.id === m.id)),
+          ]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMessages(false);
+      });
+
     return () => {
       cancelled = true;
     };
   }, [selectedRoomId]);
+
+  useEffect(() => {
+    const conn = connectionRef.current;
+    if (!selectedRoomId || !hubConnected || !conn || conn.state !== HubConnectionState.Connected) {
+      return;
+    }
+
+    const onMessage = (msg: Message) => {
+      if (msg.roomId === selectedRoomId) {
+        setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg])); //เอาข้อความใหม่ต่อท้ายข้อความเดิม
+      }
+    };
+
+    conn.on("ReceiveMessage", onMessage); //เมื่อเซิร์ฟเวอร์ส่งอีเวนต์ ReceiveMessage ให้เรียก onMessage 
+    conn.invoke("JoinRoom", selectedRoomId).catch(() => {});
+
+    return () => {
+      conn.off("ReceiveMessage", onMessage);
+      if (conn.state === HubConnectionState.Connected) {
+        conn.invoke("LeaveRoom", selectedRoomId).catch(() => {});
+      }
+    };
+  }, [selectedRoomId, hubConnected]);
+
+  const handleSendMessage = async (content: string) => {
+    const conn = connectionRef.current;
+    if (!selectedRoomId || !conn || conn.state !== HubConnectionState.Connected) {
+      throw new Error("Chat is not connected.");
+    }
+    await conn.invoke("SendMessage", selectedRoomId, content);
+  };
 
   const handleCreateRoom = async (name: string) => {
     const res = await axios.post<Room>(`${API_BASE_URL}/api/rooms`, { name });
@@ -164,8 +268,7 @@ export default function ChatPage() {
         </main>
       ) : (
         <>
-          {/* หน้าห้องแชท */}
-          <main className="flex flex-1 flex-col bg-surface">
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
             <header className="flex items-center justify-between border-b border-border px-6 py-4">
               <div className="flex items-center gap-2">
                 <span className="text-h2 font-semibold text-primary">#</span>
@@ -187,28 +290,19 @@ export default function ChatPage() {
               </div>
             </header>
 
-            <div className="flex flex-1 items-center justify-center p-8">
-              <div className="max-w-sm text-center">
-                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-primary-soft text-h2 font-semibold text-primary">
-                  #
-                </div>
-                <h2 className="mt-4 text-h2 font-bold text-text">No messages yet</h2>
-                <p className="mt-2 text-body text-muted">
-                  You are inside #{selectedRoom.name}. Real-time messaging will be connected in the next step.
-                </p>
-              </div>
-            </div>
+            <MessageList
+              roomName={selectedRoom.name}
+              messages={messages}
+              loading={loadingMessages}
+              currentUserId={state.user?.id}
+            />
 
-            <div className="border-t border-border p-4">
-              <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3.5 py-2.5">
-                <input
-                  type="text"
-                  disabled
-                  placeholder={`Message #${selectedRoom.name} (coming in feature/chat)`}
-                  className="flex-1 bg-transparent text-body text-subtle outline-none"
-                />
-              </div>
-            </div>
+            <MessageInput
+              key={selectedRoom.id}
+              roomName={selectedRoom.name}
+              disabled={!hubConnected}
+              onSend={handleSendMessage}
+            />
           </main>
 
           <RoomMembersPanel
